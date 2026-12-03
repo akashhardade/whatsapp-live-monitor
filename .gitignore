@@ -6,3 +6,4 @@ dist/
 auth/
 auth-test/
 auth_info_baileys/
+data/

@@ -16,6 +16,8 @@ import {
 } from "./baileys.js";
 import { config } from "./config.js";
 import {
+  getFeedSignatures,
+  getMessageMedia,
   getUserData,
   isBackupEnabled,
   listBackedUpData,
@@ -29,8 +31,20 @@ import {
   setBackupTargetEnabled,
   upsertBackupTarget,
 } from "./db.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import multer from "multer";
+import { importChatFile } from "./importChat.js";
 import { monitorHtml } from "./monitor.html.js";
-import { backupsPage, connectPage, loginPage, selectPage } from "./pages.js";
+import {
+  backupsPage,
+  connectPage,
+  loginPage,
+  renderChat,
+  renderSidebar,
+  selectPage,
+} from "./pages.js";
 
 const app = express();
 
@@ -131,9 +145,12 @@ app.get("/backups", requireAuth, async (req, res) => {
     groups.find((g) => g.key === requested)?.key ?? groups[0]?.key ?? null;
   const messages = selectedKey ? await listGroupMessages(selectedKey) : [];
   const wa = getWaStatus();
+  const sigs = await getFeedSignatures(selectedKey);
 
   res.type("html").send(
     backupsPage({
+      sig: sigs.sig,
+      gsig: sigs.gsig,
       waConnected: wa.status === "open",
       groups,
       selectedKey,
@@ -143,6 +160,34 @@ app.get("/backups", requireAuth, async (req, res) => {
       error: typeof req.query.err === "string" ? req.query.err : undefined,
     }),
   );
+});
+
+/** Polled by the dashboard: returns fresh sidebar/chat HTML only when something changed. */
+app.get("/api/backups/live", requireAuth, async (req, res) => {
+  try {
+    const group = typeof req.query.group === "string" ? req.query.group : "";
+    const sigs = await getFeedSignatures(group || null);
+    if (sigs.sig === req.query.sig && sigs.gsig === (req.query.gsig ?? "")) {
+      res.json({ changed: false });
+      return;
+    }
+    const groups = await listBackupGroups();
+    const selected = groups.find((g) => g.key === group) ?? null;
+    const body: Record<string, unknown> = {
+      changed: true,
+      sig: sigs.sig,
+      gsig: sigs.gsig,
+      sidebar: renderSidebar(groups, selected?.key ?? null),
+    };
+    if (selected && sigs.gsig !== (req.query.gsig ?? "")) {
+      body.chat = renderChat(true, await listGroupMessages(selected.key));
+      body.meta = `${selected.kind} · ${selected.message_count} messages`;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json(body);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
 });
 
 app.post("/api/backfill", requireAuth, async (req, res) => {
@@ -164,6 +209,93 @@ app.post("/api/backfill", requireAuth, async (req, res) => {
     return;
   }
   res.redirect(back("ok=" + encodeURIComponent("Backfill started. Refresh to see progress.")));
+});
+
+const upload = multer({
+  dest: path.join(os.tmpdir(), "wa-live-import"),
+  limits: { fileSize: config.importMaxMb * 1024 * 1024, files: 1 },
+});
+
+/** Import a WhatsApp "Export chat" file (.txt, or .zip with media) into a backed-up group. */
+app.post(
+  "/api/import",
+  requireAuth,
+  (req, res, next) => {
+    upload.single("file")(req, res, (err: unknown) => {
+      if (!err) return next();
+      const msg =
+        (err as { code?: string }).code === "LIMIT_FILE_SIZE"
+          ? `File too large (max ${config.importMaxMb} MB)`
+          : String(err);
+      res.redirect("/backups?err=" + encodeURIComponent(msg));
+    });
+  },
+  async (req, res) => {
+    const jid = String(req.body?.jid || "").trim();
+    const back = (params: string) =>
+      `/backups?group=${encodeURIComponent(jid)}&${params}`;
+    const file = req.file;
+    try {
+      if (!jid) throw new Error("Group is required");
+      if (!file) throw new Error("Choose a .txt or .zip chat export");
+      if (!(await isBackupEnabled(jid))) {
+        throw new Error("Select this group for backup first");
+      }
+      const order = String(req.body.date_order || "auto");
+      const s = await importChatFile({
+        groupKey: jid,
+        filePath: file.path,
+        originalName: file.originalname,
+        includeMedia: req.body.include_media === "on",
+        dateOrder: order === "dmy" || order === "mdy" ? order : "auto",
+        selfName: String(req.body.self_name || ""),
+      });
+      const parts = [
+        `Imported ${s.inserted} new message${s.inserted === 1 ? "" : "s"} (${s.parsed} in file)`,
+      ];
+      if (s.existing) parts.push(`${s.existing} already imported`);
+      if (s.skippedLive) parts.push(`${s.skippedLive} already captured live`);
+      if (s.attachmentsSaved) parts.push(`${s.attachmentsSaved} attachments saved`);
+      if (s.attachmentsMissing) parts.push(`${s.attachmentsMissing} without file`);
+      if (s.attachmentsSkipped) parts.push(`${s.attachmentsSkipped} too large`);
+      res.redirect(back("ok=" + encodeURIComponent(`${parts.join(" · ")} · dates read as ${s.dateOrder === "dmy" ? "DD/MM" : "MM/DD"}`)));
+    } catch (e) {
+      res.redirect(back("err=" + encodeURIComponent(e instanceof Error ? e.message : String(e))));
+    } finally {
+      if (file) await fs.unlink(file.path).catch(() => {});
+    }
+  },
+);
+
+const INLINE_MIME = /^(image\/(jpeg|png|gif|webp)|video\/(mp4|webm|quicktime)|audio\/.+)$/;
+
+/** Serve an imported attachment. Only whitelisted types render inline; everything else downloads. */
+app.get("/api/media", requireAuth, async (req, res) => {
+  const wamid = String(req.query.m || "");
+  const media = await getMessageMedia(wamid);
+  if (!media?.media_id?.startsWith("file:")) {
+    res.status(404).send("Not found");
+    return;
+  }
+  const root = path.resolve(config.mediaDir);
+  const abs = path.resolve(root, media.media_id.slice("file:".length));
+  if (!abs.startsWith(root + path.sep)) {
+    res.status(400).send("Bad path");
+    return;
+  }
+  const mime = media.mime_type || "application/octet-stream";
+  const inline = INLINE_MIME.test(mime);
+  const name = media.file_name || path.basename(abs);
+  res.setHeader("Content-Type", inline ? mime : "application/octet-stream");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+  res.setHeader(
+    "Content-Disposition",
+    `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+  );
+  res.sendFile(abs, (err) => {
+    if (err && !res.headersSent) res.status(404).send("File missing");
+  });
 });
 
 app.get("/api/backfill/status", requireAuth, (req, res) => {

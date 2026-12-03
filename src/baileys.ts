@@ -299,6 +299,7 @@ function waitForOnDemandHistory(timeoutMs: number): Promise<WAMessage[]> {
       syncType?: proto.HistorySync.HistorySyncType | null;
     }) => {
       if (data.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return;
+      console.log(`Backfill: on-demand history received (${data.messages?.length ?? 0} messages)`);
       clearTimeout(timer);
       current.ev.off("messaging-history.set", onSet);
       resolve(data.messages ?? []);
@@ -343,6 +344,9 @@ export function startBackfill(jid: string): { ok: true } | { ok: false; error: s
   return { ok: true };
 }
 
+/** History requests we sent to the phone, kept so Baileys can resend them on retry receipts. */
+const sentPeerRequests = new Map<string, proto.IMessage>();
+
 async function runBackfill(jid: string, status: BackfillStatus): Promise<void> {
   try {
     let anchor = await getBackfillAnchor(jid);
@@ -357,15 +361,38 @@ async function runBackfill(jid: string, status: BackfillStatus): Promise<void> {
         throw new Error("WhatsApp disconnected during backfill");
       }
 
-      await sock.fetchMessageHistory(
+      // Listen before sending so a fast response can't be missed.
+      const pending = waitForOnDemandHistory(BACKFILL_FETCH_TIMEOUT_MS);
+      const requestId = await sock.fetchMessageHistory(
         BACKFILL_BATCH_SIZE,
         { remoteJid: jid, fromMe: anchor.fromMe, id: anchor.id },
         anchor.tsMs,
       );
-      const batch = (await waitForOnDemandHistory(BACKFILL_FETCH_TIMEOUT_MS)).filter(
+      // The phone often can't decrypt the very first peer message on a fresh session and
+      // sends a retry receipt. Baileys can only re-send it if getMessage() returns it.
+      if (requestId) {
+        sentPeerRequests.set(requestId, {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_MESSAGE,
+            peerDataOperationRequestMessage: {
+              peerDataOperationRequestType:
+                proto.Message.PeerDataOperationRequestType.HISTORY_SYNC_ON_DEMAND,
+              historySyncOnDemandRequest: {
+                chatJid: jid,
+                oldestMsgFromMe: anchor.fromMe,
+                oldestMsgId: anchor.id,
+                oldestMsgTimestampMs: anchor.tsMs,
+                onDemandMsgCount: BACKFILL_BATCH_SIZE,
+              },
+            },
+          },
+        });
+      }
+      const batch = (await pending).filter(
         (m) => m.key.remoteJid === jid,
       );
       status.batches += 1;
+      console.log(`Backfill ${jid}: batch ${status.batches} returned ${batch.length} messages`);
       if (!batch.length) break;
 
       status.fetched += batch.length;
@@ -411,7 +438,7 @@ export async function startBaileys(): Promise<void> {
   state.lastError = null;
 
   try {
-    const logger = pino({ level: "silent" });
+    const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL ?? "silent" });
     const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     // Fixed vs article: fetchLatestBaileysVersion often causes Connection Failure
     // before QR; use current WhatsApp Web version instead.
@@ -428,9 +455,13 @@ export async function startBaileys(): Promise<void> {
       logger,
       browser: Browsers.macOS("Chrome"),
       syncFullHistory: false,
+      // Baileys defaults this to `() => !!syncFullHistory`, which drops every history
+      // message (including our on-demand backfill responses). Allow only on-demand.
+      shouldSyncHistoryMessage: (history) =>
+        history.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      getMessage: async () => undefined,
+      getMessage: async (key) => (key.id ? sentPeerRequests.get(key.id) : undefined),
     });
 
     sock = next;

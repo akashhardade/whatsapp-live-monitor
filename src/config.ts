@@ -20,4 +20,8 @@ export const config = {
   authUser: required("AUTH_USER", "admin"),
   authPassword: required("AUTH_PASSWORD", "admin"),
   sessionSecret: required("SESSION_SECRET", "dev-session-secret-change-me"),
+  /** Where imported chat attachments are stored on disk. */
+  mediaDir: process.env.MEDIA_DIR?.trim() || "data/media",
+  /** Max size of an uploaded chat export (.txt / .zip), in MB. */
+  importMaxMb: Number(process.env.IMPORT_MAX_MB || 500),
 };

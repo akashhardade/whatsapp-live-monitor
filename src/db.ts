@@ -282,7 +282,9 @@ export async function listGroupMessages(waId: string, limit = 1000) {
   const { rows } = await pool.query(
     `select * from (
        select m.wamid, coalesce(m.wa_timestamp, m.created_at) as at, m.direction,
-              m.message_type, m.body, coalesce(m.wa_from, '') as sender
+              m.message_type, m.body, coalesce(m.wa_from, '') as sender,
+              coalesce(m.payload->>'pushName', '') as push_name,
+              m.media_id, m.mime_type, m.payload->>'fileName' as file_name
        from messages m
        join conversations c on c.id = m.conversation_id
        where c.wa_id = $1 and m.direction <> 'status'
@@ -293,6 +295,131 @@ export async function listGroupMessages(waId: string, limit = 1000) {
     [waId, limit],
   );
   return rows;
+}
+
+/**
+ * Cheap change-detection tokens for the dashboard poller:
+ * `sig` changes when any message is added anywhere, `gsig` when the given group's messages change.
+ */
+export async function getFeedSignatures(
+  waId: string | null,
+): Promise<{ sig: string; gsig: string }> {
+  const all = await pool.query<{ s: string }>(
+    `select count(*)::text || ':' || coalesce(max(id), 0)::text as s
+     from messages where direction <> 'status'`,
+  );
+  let gsig = "";
+  if (waId) {
+    const grp = await pool.query<{ s: string }>(
+      `select count(*)::text || ':' || coalesce(max(m.id), 0)::text as s
+       from messages m join conversations c on c.id = m.conversation_id
+       where c.wa_id = $1 and m.direction <> 'status'`,
+      [waId],
+    );
+    gsig = grp.rows[0].s;
+  }
+  return { sig: all.rows[0].s, gsig };
+}
+
+export type ImportRow = {
+  wamid: string;
+  direction: "inbound" | "outbound";
+  sender: string | null;
+  messageType: string;
+  body: string;
+  mediaId: string | null;
+  mimeType: string | null;
+  payload: unknown;
+  at: Date;
+};
+
+/** `minute|body` fingerprints of messages captured live, used to skip duplicates on import. */
+export async function listLiveFingerprints(waId: string): Promise<Set<string>> {
+  const { rows } = await pool.query<{ minute: string; body: string }>(
+    `select floor(extract(epoch from coalesce(m.wa_timestamp, m.created_at)) / 60)::bigint as minute, m.body
+     from messages m
+     join conversations c on c.id = m.conversation_id
+     where c.wa_id = $1 and m.wamid not like 'import:%' and coalesce(m.body, '') <> ''`,
+    [waId],
+  );
+  return new Set(rows.map((r) => `${r.minute}|${r.body}`));
+}
+
+/** Bulk-insert imported chat messages. Re-importing is idempotent (same wamid). */
+export async function importMessages(
+  waId: string,
+  rows: ImportRow[],
+): Promise<{ inserted: number; existing: number }> {
+  if (!rows.length) return { inserted: 0, existing: 0 };
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const lastAt = rows.reduce((a, r) => (r.at > a ? r.at : a), rows[0].at);
+    const conv = await client.query<{ id: string }>(
+      `insert into conversations (wa_id, phone_number_id, last_message_at)
+       values ($1, 'baileys', $2)
+       on conflict (wa_id, phone_number_id) do update set
+         last_message_at = greatest(conversations.last_message_at, excluded.last_message_at)
+       returning id`,
+      [waId, lastAt],
+    );
+    const conversationId = conv.rows[0].id;
+
+    let inserted = 0;
+    const CHUNK = 300;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const chunk = rows.slice(i, i + CHUNK);
+      const params: unknown[] = [];
+      const values = chunk.map((r, j) => {
+        const o = j * 10;
+        params.push(
+          r.wamid,
+          conversationId,
+          r.direction,
+          r.sender,
+          r.messageType,
+          r.body,
+          r.mediaId,
+          r.mimeType,
+          JSON.stringify(r.payload),
+          r.at,
+        );
+        return `($${o + 1},$${o + 2},$${o + 3},$${o + 4},$${o + 5},$${o + 6},$${o + 7},$${o + 8},$${o + 9}::jsonb,$${o + 10})`;
+      });
+      const res = await client.query<{ inserted: boolean }>(
+        `insert into messages (
+           wamid, conversation_id, direction, wa_from, message_type,
+           body, media_id, mime_type, payload, wa_timestamp
+         ) values ${values.join(",")}
+         on conflict (wamid) do update set
+           media_id = coalesce(excluded.media_id, messages.media_id),
+           mime_type = coalesce(excluded.mime_type, messages.mime_type)
+         returning (xmax = 0) as inserted`,
+        params,
+      );
+      inserted += res.rows.filter((r) => r.inserted).length;
+    }
+    await client.query("commit");
+    return { inserted, existing: rows.length - inserted };
+  } catch (e) {
+    await client.query("rollback");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getMessageMedia(wamid: string) {
+  const { rows } = await pool.query<{
+    media_id: string | null;
+    mime_type: string | null;
+    file_name: string | null;
+  }>(
+    `select media_id, mime_type, payload->>'fileName' as file_name
+     from messages where wamid = $1 limit 1`,
+    [wamid],
+  );
+  return rows[0] ?? null;
 }
 
 export async function getUserData(waId: string) {

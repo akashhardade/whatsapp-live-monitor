@@ -1,4 +1,4 @@
-function shell(title: string, body: string, nav = ""): string {
+function shell(title: string, body: string, nav = "", wide = false): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -176,10 +176,101 @@ function shell(title: string, body: string, nav = ""): string {
       color: var(--muted);
     }
     .status-bar strong { color: var(--text); }
+    .media img, .media video { max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin-bottom: 4px; }
+    .media audio { width: 260px; max-width: 100%; margin-bottom: 4px; }
+    .file-link { color: var(--accent); font-size: 0.85rem; text-decoration: none; word-break: break-all; }
+    .file-note { color: var(--muted); font-size: 0.8rem; margin-bottom: 3px; }
+    .sys { text-align: center; margin: 8px 0; }
+    .sys span { color: var(--muted); font-size: 0.75rem; background: #1a2433; padding: 3px 10px; border-radius: 999px; }
+    .import-panel { padding: 14px 16px; border-bottom: 1px solid var(--line); background: #0f1824; }
+    .import-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px 16px;
+      align-items: end;
+    }
+    .import-form label { display: grid; gap: 4px; margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .import-form label.check { display: flex; gap: 8px; align-items: center; padding-bottom: 10px; }
+    .import-form label.check input { width: auto; }
+    .import-form .hint { grid-column: 1 / -1; font-size: 0.8rem; margin: 0; }
+
+    /* Wide, full-height dashboard layout */
+    body.wide { height: 100vh; display: flex; flex-direction: column; }
+    body.wide header {
+      max-width: none;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding: 14px 24px;
+    }
+    body.wide header h1 { margin: 0; }
+    body.wide header nav { margin: 0; }
+    body.wide main {
+      max-width: none;
+      width: 100%;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 0 24px 20px;
+    }
+    body.wide .dash {
+      flex: 1;
+      min-height: 0;
+      margin-top: 12px;
+      grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+    }
+    .dash .pane { display: flex; flex-direction: column; min-height: 0; }
+    .dash .group-list, .dash .chat-body { flex: 1; min-height: 0; max-height: none; overflow: auto; }
+    .dash-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .dash-top .title { font-weight: 600; }
+    .flash { margin: 8px 0 0; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem; background: #16241d; }
+    .flash.error { background: #2d1c1c; }
+    .search { padding: 8px 10px; font-size: 0.85rem; }
+    .side-search { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    .group-item { display: flex; gap: 12px; align-items: center; }
+    .group-item > div:last-child { min-width: 0; flex: 1; }
+    .avatar {
+      flex: none;
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 0.95rem;
+      color: #fff;
+    }
+    .avatar.lg { width: 42px; height: 42px; }
+    .dash .pane-head { flex-wrap: wrap; }
+    body.wide nav a { padding: 6px 10px; font-size: 0.9rem; }
+    .head-title { display: flex; gap: 12px; align-items: center; min-width: 0; flex: 1 1 260px; }
+    .head-title > div:last-child { min-width: 0; }
+    .head-title .name { font-weight: 600; font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .tools .search { width: 220px; }
+    .btn.sm { padding: 6px 10px; font-size: 0.85rem; }
+    .chat-body { background: #0b1118; padding: 12px clamp(14px, 4vw, 56px) 24px; }
+    .day { position: sticky; top: 4px; z-index: 1; }
+    .day span { box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+    .bubble { max-width: min(72%, 760px); width: fit-content; min-width: 96px; }
+    @media (max-width: 800px) {
+      body.wide { height: auto; display: block; }
+      body.wide main { display: block; padding: 0 12px 16px; }
+      body.wide header { padding: 12px; }
+      body.wide .dash { grid-template-columns: 1fr; grid-template-rows: auto; height: auto; }
+      .dash .group-list { max-height: 30vh; }
+      .dash .chat-body { max-height: 70vh; }
+      .tools .search { width: 100%; }
+    }
     .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
   </style>
 </head>
-<body>
+<body${wide ? ' class="wide"' : ""}>
   <header>
     <h1>WhatsApp <span>Live</span> Backup</h1>
     ${nav}
@@ -344,9 +435,92 @@ type DashboardMessage = {
   message_type: string;
   body: string | null;
   sender: string;
+  push_name?: string | null;
+  media_id?: string | null;
+  mime_type?: string | null;
+  file_name?: string | null;
 };
 
+function mediaHtml(m: DashboardMessage): string {
+  const name = m.file_name || "attachment";
+  if (m.media_id?.startsWith("file:")) {
+    const url = `/api/media?m=${encodeURIComponent(m.wamid)}`;
+    const mime = m.mime_type || "";
+    if (/^image\/(jpeg|png|gif|webp)$/.test(mime)) {
+      return `<div class="media"><a href="${url}" target="_blank"><img src="${url}" loading="lazy" alt="${esc(name)}" /></a></div>`;
+    }
+    if (/^video\/(mp4|webm|quicktime)$/.test(mime)) {
+      return `<div class="media"><video controls preload="none" src="${url}"></video></div>`;
+    }
+    if (mime.startsWith("audio/")) {
+      return `<div class="media"><audio controls preload="none" src="${url}"></audio></div>`;
+    }
+    return `<div class="media"><a class="file-link" href="${url}" download>📎 ${esc(name)}</a></div>`;
+  }
+  if (m.file_name) return `<div class="file-note">📎 ${esc(m.file_name)} <span class="muted">(not included in import)</span></div>`;
+  if (m.message_type === "media") return `<div class="file-note">📎 media <span class="muted">(not included in export)</span></div>`;
+  return "";
+}
+
+export function renderSidebar(groups: DashboardGroup[], selectedKey: string | null): string {
+  if (!groups.length) {
+    return `<div class="empty">No groups selected for backup.<br/><a href="/select">Select groups</a></div>`;
+  }
+  return groups
+    .map(
+      (g) => `<a class="group-item ${g.key === selectedKey ? "active" : ""}"
+          href="/backups?group=${encodeURIComponent(g.key)}">
+        ${avatar(g.label)}
+        <div>
+          <div class="group-name">${esc(g.label)}</div>
+          <div class="group-meta">${g.message_count} msgs · ${g.last_at ? esc(formatDay(g.last_at)) : "no messages yet"}</div>
+        </div>
+      </a>`,
+    )
+    .join("");
+}
+
+export function renderChat(hasGroup: boolean, messages: DashboardMessage[]): string {
+  if (!hasGroup) {
+    return `<div class="empty">Select a group on the left to view its backup.</div>`;
+  }
+  if (!messages.length) {
+    return `<div class="empty">No messages saved for this group yet.<br/>Import an exported chat above, or wait for live messages.</div>`;
+  }
+  let lastDay = "";
+  const parts: string[] = [];
+  for (const m of messages) {
+    // Internal WhatsApp bookkeeping messages carry no content worth showing.
+    if (/^(protocolMessage|senderKeyDistributionMessage|messageContextInfo)$/.test(m.message_type)) continue;
+    const day = formatDay(m.at);
+    if (day !== lastDay) {
+      parts.push(`<div class="day"><span>${esc(day)}</span></div>`);
+      lastDay = day;
+    }
+    if (m.message_type === "system") {
+      parts.push(`<div class="sys"><span>${esc(m.body || "")}</span></div>`);
+      continue;
+    }
+    const out = m.direction === "outbound";
+    const media = mediaHtml(m);
+    const typeTag =
+      !media && m.message_type && m.message_type !== "text"
+        ? ` <span class="pill">${esc(m.message_type)}</span>`
+        : "";
+    parts.push(`<div class="bubble ${out ? "out" : ""}">
+        ${out ? "" : `<div class="who">${esc(m.push_name || shortSender(m.sender))}</div>`}
+        ${media}
+        <div class="text">${esc(m.body || "")}${typeTag}</div>
+        <div class="meta-line">${esc(formatTime(m.at))}</div>
+      </div>`);
+  }
+  return parts.join("");
+}
+
 export function backupsPage(opts: {
+  /** Change-detection tokens for the live-update poller (all messages / selected group). */
+  sig?: string;
+  gsig?: string;
   waConnected: boolean;
   groups: DashboardGroup[];
   selectedKey: string | null;
@@ -363,93 +537,167 @@ export function backupsPage(opts: {
 }): string {
   const selected = opts.groups.find((g) => g.key === opts.selectedKey) ?? null;
 
-  const sidebar = opts.groups.length
-    ? opts.groups
-        .map(
-          (g) => `<a class="group-item ${g.key === opts.selectedKey ? "active" : ""}"
-              href="/backups?group=${encodeURIComponent(g.key)}">
-            <div class="group-name">${esc(g.label)}</div>
-            <div class="group-meta">${g.message_count} msgs · ${g.last_at ? esc(formatDay(g.last_at)) : "no messages yet"}</div>
-          </a>`,
-        )
-        .join("")
-    : `<div class="empty">No groups selected for backup.<br/><a href="/select">Select groups</a></div>`;
-
-  let chat: string;
-  if (!selected) {
-    chat = `<div class="empty">Select a group on the left to view its backup.</div>`;
-  } else if (!opts.messages.length) {
-    chat = `<div class="empty">No messages saved for this group yet.<br/>Run a backfill or wait for live messages.</div>`;
-  } else {
-    let lastDay = "";
-    const parts: string[] = [];
-    for (const m of opts.messages) {
-      const day = formatDay(m.at);
-      if (day !== lastDay) {
-        parts.push(`<div class="day"><span>${esc(day)}</span></div>`);
-        lastDay = day;
-      }
-      const out = m.direction === "outbound";
-      const typeTag =
-        m.message_type && m.message_type !== "text"
-          ? ` <span class="pill">${esc(m.message_type)}</span>`
-          : "";
-      parts.push(`<div class="bubble ${out ? "out" : ""}">
-          ${out ? "" : `<div class="who">${esc(shortSender(m.sender))}</div>`}
-          <div class="text">${esc(m.body || "")}${typeTag}</div>
-          <div class="meta-line">${esc(formatTime(m.at))}</div>
-        </div>`);
-    }
-    chat = parts.join("");
-  }
+  const sidebar = renderSidebar(opts.groups, opts.selectedKey);
+  const chat = renderChat(Boolean(selected), opts.messages);
 
   const statusText = opts.backfill
     ? `Backfill: <strong>${esc(opts.backfill.state)}</strong> · batches ${opts.backfill.batches} · fetched ${opts.backfill.fetched} · saved ${opts.backfill.saved}${
         opts.backfill.error ? ` · <span class="error">${esc(opts.backfill.error)}</span>` : ""
       }`
-    : "Backfill not run yet for this group.";
+    : "";
+
+  const importOpen = Boolean(selected) && !opts.messages.length;
 
   const header = selected
     ? `<div class="pane-head">
-         <div>
-           <div style="font-weight:600;font-size:1rem">${esc(selected.label)}</div>
-           <div class="muted" style="font-size:0.8rem">${esc(selected.kind)} · ${selected.message_count} messages · ${esc(selected.key)}</div>
+         <div class="head-title">
+           ${avatar(selected.label, "lg")}
+           <div>
+             <div class="name">${esc(selected.label)}</div>
+             <div class="muted" style="font-size:0.8rem" id="head-meta" title="${esc(selected.key)}">${esc(selected.kind)} · ${selected.message_count} messages</div>
+           </div>
          </div>
-         <form class="inline-form" method="post" action="/api/backfill">
-           <input type="hidden" name="jid" value="${esc(selected.key)}" />
-           <button class="btn" type="submit" ${opts.waConnected ? "" : "disabled"}>Backfill older history</button>
-         </form>
+         <div class="tools">
+           <input class="search" id="msg-search" type="search" placeholder="Search messages…" />
+           <button class="btn sm" type="button" id="import-toggle">⬆ Import chat</button>
+           <form class="inline-form" method="post" action="/api/backfill">
+             <input type="hidden" name="jid" value="${esc(selected.key)}" />
+             <button class="btn sm" type="submit" ${opts.waConnected ? "" : "disabled"}>Backfill older history</button>
+           </form>
+         </div>
        </div>
-       <div class="status-bar">${statusText}</div>`
+       ${statusText ? `<div class="status-bar">${statusText}</div>` : ""}
+       <div class="import-panel" id="import-panel" ${importOpen ? "" : "hidden"}>
+         <form class="import-form" method="post" action="/api/import" enctype="multipart/form-data">
+           <input type="hidden" name="jid" value="${esc(selected.key)}" />
+           <label>Exported chat (.txt, or .zip with media)
+             <input type="file" name="file" accept=".txt,.zip,text/plain,application/zip" required />
+           </label>
+           <label>Your name in this chat (optional)
+             <input name="self_name" placeholder="Name exactly as in the export" />
+           </label>
+           <label>Date format in the file
+             <select name="date_order">
+               <option value="auto">Auto-detect</option>
+               <option value="dmy">Day first (31/12/2024)</option>
+               <option value="mdy">Month first (12/31/2024)</option>
+             </select>
+           </label>
+           <label class="check"><input type="checkbox" name="include_media" checked /> Include attachments</label>
+           <div><button class="btn" type="submit">Import</button></div>
+           <p class="hint muted">In WhatsApp: open the group → group name → Export chat → Without media / Include media. Your name makes your messages show on the right. Re-importing the same file is safe; duplicates are skipped.</p>
+         </form>
+       </div>`
     : `<div class="pane-head"><h2>Conversation</h2></div>`;
 
   const banner = opts.waConnected
     ? `<span class="pill live">WhatsApp live</span>`
     : `<span class="pill off">WhatsApp disconnected</span>`;
 
+  const live = JSON.stringify({
+    group: opts.selectedKey ?? "",
+    sig: opts.sig ?? "",
+    gsig: opts.gsig ?? "",
+  }).replace(/</g, "\\u003c");
+
+  const script = `<script>
+    (function () {
+      var LIVE = ${live};
+      var cb = document.querySelector('.chat-body');
+      var list = document.querySelector('.group-list');
+      var gs = document.getElementById('group-search');
+      var ms = document.getElementById('msg-search');
+      var meta = document.getElementById('head-meta');
+      var stamp = document.getElementById('live-stamp');
+      function down() { if (cb) cb.scrollTop = cb.scrollHeight; }
+      function nearBottom() { return !cb || cb.scrollHeight - cb.scrollTop - cb.clientHeight < 120; }
+      function filterGroups() {
+        var q = gs ? gs.value.toLowerCase() : '';
+        document.querySelectorAll('.group-item').forEach(function (a) {
+          a.style.display = a.textContent.toLowerCase().indexOf(q) >= 0 ? '' : 'none';
+        });
+      }
+      function filterMsgs() {
+        var q = ms ? ms.value.toLowerCase() : '';
+        document.querySelectorAll('.chat-body .bubble').forEach(function (b) {
+          b.style.display = !q || b.textContent.toLowerCase().indexOf(q) >= 0 ? '' : 'none';
+        });
+      }
+      down();
+      window.addEventListener('load', down);
+      if (gs) gs.addEventListener('input', filterGroups);
+      if (ms) ms.addEventListener('input', filterMsgs);
+      var it = document.getElementById('import-toggle'), ip = document.getElementById('import-panel');
+      if (it && ip) it.addEventListener('click', function () { ip.hidden = !ip.hidden; });
+
+      // Live updates: poll for new messages and swap them in without a page reload.
+      function poll() {
+        if (document.hidden) return next();
+        var url = '/api/backups/live?sig=' + encodeURIComponent(LIVE.sig) +
+          '&gsig=' + encodeURIComponent(LIVE.gsig) +
+          (LIVE.group ? '&group=' + encodeURIComponent(LIVE.group) : '');
+        fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+          .then(function (r) {
+            var ct = r.headers.get('content-type') || '';
+            return r.ok && ct.indexOf('json') >= 0 ? r.json() : null;
+          })
+          .then(function (d) {
+            if (!d) return;
+            if (stamp) stamp.textContent = 'live · updated ' + new Date().toLocaleTimeString();
+            if (!d.changed) return;
+            LIVE.sig = d.sig;
+            if (list && d.sidebar != null) { list.innerHTML = d.sidebar; filterGroups(); }
+            if (d.chat != null && cb) {
+              var stick = nearBottom();
+              cb.innerHTML = d.chat;
+              LIVE.gsig = d.gsig;
+              if (meta && d.meta) meta.textContent = d.meta;
+              filterMsgs();
+              if (stick) down();
+            }
+          })
+          .catch(function () {})
+          .then(next);
+      }
+      function next() { setTimeout(poll, 3000); }
+      next();
+    })();
+  </script>`;
+
   return shell(
     "Backed up data",
-    `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    `<div class="dash-top">
        <div>
-         <strong>Backup dashboard</strong>
-         <div class="muted" style="font-size:0.85rem">${opts.groups.length} group${opts.groups.length === 1 ? "" : "s"} backed up</div>
+         <span class="title">Backup dashboard</span>
+         <span class="muted" style="margin-left:8px;font-size:0.85rem">${opts.groups.length} group${opts.groups.length === 1 ? "" : "s"} backed up</span>
        </div>
-       <div>${banner}</div>
+       <div><span class="muted" id="live-stamp" style="font-size:0.8rem;margin-right:8px"></span>${banner}</div>
      </div>
-     ${opts.notice ? `<p class="ok">${esc(opts.notice)}</p>` : ""}
-     ${opts.error ? `<p class="error">${esc(opts.error)}</p>` : ""}
+     ${opts.notice ? `<div class="flash ok">${esc(opts.notice)}</div>` : ""}
+     ${opts.error ? `<div class="flash error">${esc(opts.error)}</div>` : ""}
      <div class="dash">
        <aside class="pane">
-         <div class="pane-head"><h2>Groups</h2></div>
+         <div class="pane-head"><h2>Groups</h2><a class="muted" style="font-size:0.8rem" href="/select">Manage</a></div>
+         <div class="side-search"><input class="search" id="group-search" type="search" placeholder="Search groups…" /></div>
          <div class="group-list">${sidebar}</div>
        </aside>
        <section class="pane">
          ${header}
          <div class="chat-body">${chat}</div>
        </section>
-     </div>`,
+     </div>
+     ${opts.backfill?.state === "running" ? `<script>setTimeout(() => location.reload(), 3000)</script>` : ""}
+     ${script}`,
     appNav,
+    true,
   );
+}
+
+function avatar(label: string, size = ""): string {
+  let hash = 0;
+  for (const ch of label) hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
+  const initial = Array.from(label.trim())[0]?.toUpperCase() || "?";
+  return `<div class="avatar ${size}" style="background:hsl(${hash % 360} 45% 34%)">${esc(initial)}</div>`;
 }
 
 function formatDay(value: Date | string): string {
