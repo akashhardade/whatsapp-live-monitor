@@ -85,6 +85,8 @@ export async function upsertMessage(input: UpsertMessageInput): Promise<void> {
        on conflict (wamid) do update set
          status = coalesce(excluded.status, messages.status),
          body = coalesce(excluded.body, messages.body),
+         media_id = coalesce(excluded.media_id, messages.media_id),
+         mime_type = coalesce(excluded.mime_type, messages.mime_type),
          payload = excluded.payload`,
       [
         input.wamid,

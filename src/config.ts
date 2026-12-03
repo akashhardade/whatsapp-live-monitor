@@ -24,4 +24,6 @@ export const config = {
   mediaDir: process.env.MEDIA_DIR?.trim() || "data/media",
   /** Max size of an uploaded chat export (.txt / .zip), in MB. */
   importMaxMb: Number(process.env.IMPORT_MAX_MB || 500),
+  /** Live/backfilled attachments larger than this are skipped (text is still saved), in MB. */
+  mediaMaxMb: Number(process.env.MEDIA_MAX_MB || 200),
 };

@@ -21,14 +21,17 @@ import makeWASocket, {
 import pino from "pino";
 import QRCode from "qrcode";
 import qrcodeTerminal from "qrcode-terminal";
+import { config } from "./config.js";
 import {
   getBackfillAnchor,
+  getMessageMedia,
   isBackupEnabled,
   logWebhook,
   touchConversation,
   upsertMessage,
   type UpsertMessageInput,
 } from "./db.js";
+import { baseMime, extFor, saveMediaFile } from "./media.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.join(__dirname, "..", "auth");
@@ -216,12 +219,59 @@ async function handleCommands(remoteJid: string, text: string): Promise<void> {
   }
 }
 
+const MEDIA_KINDS = [
+  "imageMessage",
+  "videoMessage",
+  "audioMessage",
+  "documentMessage",
+  "stickerMessage",
+] as const;
+
+/**
+ * If the message carries an image/video/audio/document/sticker, download it and point the row
+ * at the saved file. Failures are logged and never block the text from being saved.
+ */
+async function attachMedia(msg: WAMessage, row: UpsertMessageInput): Promise<void> {
+  const content = extractMessageContent(msg.message ?? undefined);
+  if (!content) return;
+  const kind = MEDIA_KINDS.find((k) => content[k]);
+  if (!kind) return;
+
+  // Already downloaded on an earlier pass (e.g. live, then backfill): keep the existing file.
+  const existing = await getMessageMedia(row.wamid);
+  if (existing?.media_id) return;
+
+  const info = content[kind] as {
+    mimetype?: string | null;
+    fileName?: string | null;
+    fileLength?: Parameters<typeof toNumber>[0];
+  };
+  const sizeMb = toNumber(info.fileLength) / (1024 * 1024);
+  if (sizeMb > config.mediaMaxMb) {
+    console.warn(`Skipping ${kind} ${row.wamid}: ${sizeMb.toFixed(1)} MB exceeds MEDIA_MAX_MB`);
+    return;
+  }
+
+  try {
+    const data = await downloadMessageMedia(msg);
+    const mime = baseMime(info.mimetype || "application/octet-stream");
+    const name =
+      (kind === "documentMessage" && info.fileName) || `${msg.key.id}.${extFor(mime)}`;
+    row.mediaId = await saveMediaFile(row.waId, row.wamid, name, data);
+    row.mimeType = mime;
+    row.payload = { ...(msg as object), fileName: name };
+  } catch (e) {
+    console.warn(`Media download failed for ${row.wamid}: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
 /** Live message from the socket: log it, store it, and answer direct-chat commands. */
 async function persistLiveMessage(msg: WAMessage): Promise<void> {
   const row = buildRow(msg);
   if (!row) return;
 
   await logWebhook({ source: "baileys", message: msg });
+  if (await isBackupEnabled(row.waId)) await attachMedia(msg, row);
   const saved = await storeRow(row);
   if (saved) {
     console.log(`Backed up ${row.messageType} from ${row.waId}`);
@@ -398,7 +448,9 @@ async function runBackfill(jid: string, status: BackfillStatus): Promise<void> {
       status.fetched += batch.length;
       for (const msg of batch) {
         const row = buildRow(msg);
-        if (row && (await storeRow(row))) status.saved += 1;
+        if (!row) continue;
+        await attachMedia(msg, row);
+        if (await storeRow(row)) status.saved += 1;
       }
 
       // Walk further back from the oldest message in this batch.
