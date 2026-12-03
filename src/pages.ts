@@ -9,10 +9,13 @@ function shell(title: string, body: string, nav = ""): string {
     :root {
       --bg: #0f1419;
       --panel: #1a2332;
+      --panel-2: #0d141d;
       --text: #e7ecf3;
       --muted: #8b9bb4;
       --accent: #25d366;
       --line: #2a3648;
+      --bubble-in: #1f2c3d;
+      --bubble-out: #144d37;
     }
     * { box-sizing: border-box; }
     body {
@@ -38,6 +41,7 @@ function shell(title: string, body: string, nav = ""): string {
       cursor: pointer;
     }
     nav a:hover, .btn:hover { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .card {
       background: color-mix(in srgb, var(--panel) 92%, black);
       border: 1px solid var(--line);
@@ -75,6 +79,18 @@ function shell(title: string, body: string, nav = ""): string {
       padding: 12px;
       margin: 12px 0;
     }
+    .pill {
+      display: inline-block;
+      font-size: 0.7rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #243246;
+      color: var(--muted);
+      vertical-align: middle;
+    }
+    .pill.live { background: #163d2b; color: var(--accent); }
+    .pill.off { background: #3d2222; color: #ff8f8f; }
+    .inline-form { margin: 0; }
     table { width: 100%; border-collapse: collapse; }
     th, td {
       text-align: left;
@@ -84,6 +100,83 @@ function shell(title: string, body: string, nav = ""): string {
       font-size: 0.92rem;
     }
     th { color: var(--muted); font-weight: 600; }
+
+    /* Backup dashboard */
+    .dash {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      gap: 16px;
+      margin-top: 16px;
+    }
+    @media (max-width: 800px) { .dash { grid-template-columns: 1fr; } }
+    .pane {
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      overflow: hidden;
+      min-width: 0;
+    }
+    .pane-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--line);
+      background: var(--panel);
+    }
+    .pane-head h2 {
+      margin: 0;
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .group-list { max-height: 72vh; overflow: auto; }
+    .group-item {
+      display: block;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--line);
+      color: var(--text);
+      text-decoration: none;
+    }
+    .group-item:hover { background: #1c2838; }
+    .group-item.active { background: #1e3348; box-shadow: inset 3px 0 0 var(--accent); }
+    .group-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .group-meta { color: var(--muted); font-size: 0.78rem; margin-top: 3px; }
+    .chat-body {
+      padding: 16px 20px 24px;
+      max-height: 68vh;
+      overflow: auto;
+    }
+    .day { text-align: center; margin: 18px 0 10px; }
+    .day span {
+      background: #243246;
+      color: var(--muted);
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+    }
+    .bubble {
+      max-width: 72%;
+      background: var(--bubble-in);
+      border-radius: 10px;
+      padding: 7px 11px 5px;
+      margin: 5px 0;
+      word-break: break-word;
+    }
+    .bubble.out { margin-left: auto; background: var(--bubble-out); }
+    .who { color: var(--accent); font-size: 0.78rem; font-weight: 600; margin-bottom: 2px; }
+    .text { white-space: pre-wrap; font-size: 0.95rem; line-height: 1.4; }
+    .meta-line { color: var(--muted); font-size: 0.7rem; text-align: right; margin-top: 3px; }
+    .status-bar {
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--line);
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .status-bar strong { color: var(--text); }
+    .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
   </style>
 </head>
 <body>
@@ -111,7 +204,7 @@ export function loginPage(error?: string): string {
     `<div class="card" style="max-width:420px">
       <h2 style="margin-top:0">App login</h2>
       <p class="muted">Sign in, scan WhatsApp QR, then select groups for live backup.</p>
-      ${error ? `<p class="error">${error}</p>` : ""}
+      ${error ? `<p class="error">${esc(error)}</p>` : ""}
       <form method="post" action="/login">
         <label for="username">Username</label>
         <input id="username" name="username" autocomplete="username" required />
@@ -178,7 +271,7 @@ export function selectPage(opts: {
           <strong>${esc(g.label)}</strong>
           <div class="muted">${esc(g.kind)} · ${esc(g.target_key)} · ${g.message_count} msgs</div>
         </div>
-        <form method="post" action="/api/backup-targets/toggle">
+        <form class="inline-form" method="post" action="/api/backup-targets/toggle">
           <input type="hidden" name="target_key" value="${esc(g.target_key)}" />
           <input type="hidden" name="label" value="${esc(g.label)}" />
           <input type="hidden" name="kind" value="${esc(g.kind)}" />
@@ -236,94 +329,148 @@ export function selectPage(opts: {
   );
 }
 
-export function backupsPage(
-  rows: Array<{
-    at: string;
-    group_key: string;
-    group_label: string;
-    sender: string;
-    direction: string;
-    message_type: string;
-    body: string | null;
-  }>,
-): string {
-  if (!rows.length) {
-    return shell(
-      "Backed up data",
-      `<div class="card">
-        <h2 style="margin-top:0">Backed up data</h2>
-        <p class="muted">No backed up messages yet. Connect WhatsApp, select a group, then wait for live messages.</p>
-      </div>`,
-      appNav,
-    );
-  }
+type DashboardGroup = {
+  key: string;
+  label: string;
+  kind: string;
+  message_count: number;
+  last_at: Date | string | null;
+};
 
-  const groups = new Map<
-    string,
-    {
-      label: string;
-      key: string;
-      messages: typeof rows;
-    }
-  >();
+type DashboardMessage = {
+  wamid: string;
+  at: Date | string;
+  direction: string;
+  message_type: string;
+  body: string | null;
+  sender: string;
+};
 
-  for (const row of rows) {
-    const key = row.group_key;
-    const existing = groups.get(key);
-    if (existing) {
-      existing.messages.push(row);
-    } else {
-      groups.set(key, {
-        key,
-        label: row.group_label || row.group_key,
-        messages: [row],
-      });
-    }
-  }
+export function backupsPage(opts: {
+  waConnected: boolean;
+  groups: DashboardGroup[];
+  selectedKey: string | null;
+  messages: DashboardMessage[];
+  backfill: {
+    state: string;
+    fetched: number;
+    saved: number;
+    batches: number;
+    error: string | null;
+  } | null;
+  notice?: string;
+  error?: string;
+}): string {
+  const selected = opts.groups.find((g) => g.key === opts.selectedKey) ?? null;
 
-  const sections = [...groups.values()]
-    .map((group) => {
-      const sorted = [...group.messages].sort(
-        (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime(),
-      );
-      const rowsHtml = sorted
+  const sidebar = opts.groups.length
+    ? opts.groups
         .map(
-          (r) => `<tr>
-            <td>${esc(r.sender)}</td>
-            <td>${esc(r.body || "")}</td>
-            <td>${esc(r.at)}</td>
-            <td>${esc(r.direction)} / ${esc(r.message_type)}</td>
-          </tr>`
+          (g) => `<a class="group-item ${g.key === opts.selectedKey ? "active" : ""}"
+              href="/backups?group=${encodeURIComponent(g.key)}">
+            <div class="group-name">${esc(g.label)}</div>
+            <div class="group-meta">${g.message_count} msgs · ${g.last_at ? esc(formatDay(g.last_at)) : "no messages yet"}</div>
+          </a>`,
         )
-        .join("");
+        .join("")
+    : `<div class="empty">No groups selected for backup.<br/><a href="/select">Select groups</a></div>`;
 
-      return `<div class="card">
-        <h2 style="margin-top:0">${esc(group.label)}</h2>
-        <p class="muted">${esc(group.key)} · ${sorted.length} message${sorted.length === 1 ? "" : "s"}</p>
-        <table>
-          <thead>
-            <tr>
-              <th>Sender</th>
-              <th>Data</th>
-              <th>Time</th>
-              <th>Type</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </div>`;
-    })
-    .join("");
+  let chat: string;
+  if (!selected) {
+    chat = `<div class="empty">Select a group on the left to view its backup.</div>`;
+  } else if (!opts.messages.length) {
+    chat = `<div class="empty">No messages saved for this group yet.<br/>Run a backfill or wait for live messages.</div>`;
+  } else {
+    let lastDay = "";
+    const parts: string[] = [];
+    for (const m of opts.messages) {
+      const day = formatDay(m.at);
+      if (day !== lastDay) {
+        parts.push(`<div class="day"><span>${esc(day)}</span></div>`);
+        lastDay = day;
+      }
+      const out = m.direction === "outbound";
+      const typeTag =
+        m.message_type && m.message_type !== "text"
+          ? ` <span class="pill">${esc(m.message_type)}</span>`
+          : "";
+      parts.push(`<div class="bubble ${out ? "out" : ""}">
+          ${out ? "" : `<div class="who">${esc(shortSender(m.sender))}</div>`}
+          <div class="text">${esc(m.body || "")}${typeTag}</div>
+          <div class="meta-line">${esc(formatTime(m.at))}</div>
+        </div>`);
+    }
+    chat = parts.join("");
+  }
+
+  const statusText = opts.backfill
+    ? `Backfill: <strong>${esc(opts.backfill.state)}</strong> · batches ${opts.backfill.batches} · fetched ${opts.backfill.fetched} · saved ${opts.backfill.saved}${
+        opts.backfill.error ? ` · <span class="error">${esc(opts.backfill.error)}</span>` : ""
+      }`
+    : "Backfill not run yet for this group.";
+
+  const header = selected
+    ? `<div class="pane-head">
+         <div>
+           <div style="font-weight:600;font-size:1rem">${esc(selected.label)}</div>
+           <div class="muted" style="font-size:0.8rem">${esc(selected.kind)} · ${selected.message_count} messages · ${esc(selected.key)}</div>
+         </div>
+         <form class="inline-form" method="post" action="/api/backfill">
+           <input type="hidden" name="jid" value="${esc(selected.key)}" />
+           <button class="btn" type="submit" ${opts.waConnected ? "" : "disabled"}>Backfill older history</button>
+         </form>
+       </div>
+       <div class="status-bar">${statusText}</div>`
+    : `<div class="pane-head"><h2>Conversation</h2></div>`;
+
+  const banner = opts.waConnected
+    ? `<span class="pill live">WhatsApp live</span>`
+    : `<span class="pill off">WhatsApp disconnected</span>`;
 
   return shell(
     "Backed up data",
-    `<div class="card">
-      <h2 style="margin-top:0">Backed up data</h2>
-      <p class="muted">Messages grouped by chat/group.</p>
-    </div>
-    ${sections}`,
+    `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+       <div>
+         <strong>Backup dashboard</strong>
+         <div class="muted" style="font-size:0.85rem">${opts.groups.length} group${opts.groups.length === 1 ? "" : "s"} backed up</div>
+       </div>
+       <div>${banner}</div>
+     </div>
+     ${opts.notice ? `<p class="ok">${esc(opts.notice)}</p>` : ""}
+     ${opts.error ? `<p class="error">${esc(opts.error)}</p>` : ""}
+     <div class="dash">
+       <aside class="pane">
+         <div class="pane-head"><h2>Groups</h2></div>
+         <div class="group-list">${sidebar}</div>
+       </aside>
+       <section class="pane">
+         ${header}
+         <div class="chat-body">${chat}</div>
+       </section>
+     </div>`,
     appNav,
   );
+}
+
+function formatDay(value: Date | string): string {
+  return new Date(value).toLocaleDateString("en-GB", {
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatTime(value: Date | string): string {
+  return new Date(value).toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function shortSender(sender: string): string {
+  const digits = sender.split("@")[0] || sender;
+  return digits.length > 6 ? `+${digits}` : digits || "Unknown";
 }
 
 function esc(s: unknown): string {

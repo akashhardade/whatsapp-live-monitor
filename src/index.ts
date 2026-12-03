@@ -7,17 +7,22 @@ import {
   verifyCredentials,
 } from "./auth.js";
 import {
+  getBackfillStatus,
   getWaStatus,
   listJoinedGroups,
   sendText,
+  startBackfill,
   startBaileys,
 } from "./baileys.js";
 import { config } from "./config.js";
 import {
   getUserData,
+  isBackupEnabled,
   listBackedUpData,
+  listBackupGroups,
   listBackupTargets,
   listConversations,
+  listGroupMessages,
   listRecent,
   listSelectableGroups,
   pool,
@@ -119,9 +124,51 @@ app.get("/select", requireAuth, async (req, res) => {
   );
 });
 
-app.get("/backups", requireAuth, async (_req, res) => {
-  const rows = await listBackedUpData(500);
-  res.type("html").send(backupsPage(rows));
+app.get("/backups", requireAuth, async (req, res) => {
+  const groups = await listBackupGroups();
+  const requested = typeof req.query.group === "string" ? req.query.group : "";
+  const selectedKey =
+    groups.find((g) => g.key === requested)?.key ?? groups[0]?.key ?? null;
+  const messages = selectedKey ? await listGroupMessages(selectedKey) : [];
+  const wa = getWaStatus();
+
+  res.type("html").send(
+    backupsPage({
+      waConnected: wa.status === "open",
+      groups,
+      selectedKey,
+      messages,
+      backfill: selectedKey ? getBackfillStatus(selectedKey) : null,
+      notice: typeof req.query.ok === "string" ? req.query.ok : undefined,
+      error: typeof req.query.err === "string" ? req.query.err : undefined,
+    }),
+  );
+});
+
+app.post("/api/backfill", requireAuth, async (req, res) => {
+  const jid = String(req.body.jid || "").trim();
+  const back = (params: string) =>
+    `/backups?group=${encodeURIComponent(jid)}&${params}`;
+
+  if (!jid) {
+    res.redirect("/backups?err=" + encodeURIComponent("Group is required"));
+    return;
+  }
+  if (!(await isBackupEnabled(jid))) {
+    res.redirect(back("err=" + encodeURIComponent("Select this group for backup first")));
+    return;
+  }
+  const result = startBackfill(jid);
+  if (!result.ok) {
+    res.redirect(back("err=" + encodeURIComponent(result.error)));
+    return;
+  }
+  res.redirect(back("ok=" + encodeURIComponent("Backfill started. Refresh to see progress.")));
+});
+
+app.get("/api/backfill/status", requireAuth, (req, res) => {
+  const jid = String(req.query.jid || "");
+  res.json(getBackfillStatus(jid) ?? { state: "idle" });
 });
 
 app.get("/monitor", requireAuth, (_req, res) => {

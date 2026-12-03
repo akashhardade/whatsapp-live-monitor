@@ -12,6 +12,8 @@ import makeWASocket, {
   isJidGroup,
   isJidStatusBroadcast,
   makeCacheableSignalKeyStore,
+  proto,
+  toNumber,
   type WAMessage,
   type WASocket,
   useMultiFileAuthState,
@@ -20,6 +22,7 @@ import pino from "pino";
 import QRCode from "qrcode";
 import qrcodeTerminal from "qrcode-terminal";
 import {
+  getBackfillAnchor,
   isBackupEnabled,
   logWebhook,
   touchConversation,
@@ -30,11 +33,25 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.join(__dirname, "..", "auth");
 
+const BACKFILL_BATCH_SIZE = 50;
+const BACKFILL_MAX_BATCHES = 100;
+const BACKFILL_FETCH_TIMEOUT_MS = 60_000;
+
 export type WaConnectionStatus = {
   status: "idle" | "connecting" | "qr" | "open" | "close";
   qrDataUrl: string | null;
   lastError: string | null;
   user: { id: string; name?: string } | null;
+};
+
+export type BackfillStatus = {
+  state: "running" | "done" | "error";
+  fetched: number;
+  saved: number;
+  batches: number;
+  startedAt: string;
+  finishedAt: string | null;
+  error: string | null;
 };
 
 type GroupInfo = { id: string; subject: string; participants: number };
@@ -49,6 +66,9 @@ const state: WaConnectionStatus = {
   lastError: null,
   user: null,
 };
+
+const backfills = new Map<string, BackfillStatus>();
+let backfillRunning = false;
 
 function disconnectStatusCode(err: unknown): number | undefined {
   if (err instanceof Boom) return err.output?.statusCode;
@@ -72,16 +92,10 @@ function messageText(msg: WAMessage): { type: string; body: string | null } {
     return { type: "text", body: content.extendedTextMessage.text };
   }
   if (content.imageMessage) {
-    return {
-      type: "image",
-      body: content.imageMessage.caption || "[image]",
-    };
+    return { type: "image", body: content.imageMessage.caption || "[image]" };
   }
   if (content.videoMessage) {
-    return {
-      type: "video",
-      body: content.videoMessage.caption || "[video]",
-    };
+    return { type: "video", body: content.videoMessage.caption || "[video]" };
   }
   if (content.audioMessage) {
     return {
@@ -123,6 +137,56 @@ function messageText(msg: WAMessage): { type: string; body: string | null } {
   return { type: String(type), body: `[${type}]` };
 }
 
+/** Convert a Baileys message into the row shape stored in Postgres. */
+function buildRow(msg: WAMessage): UpsertMessageInput | null {
+  const remoteJid = msg.key.remoteJid;
+  if (!remoteJid || isJidStatusBroadcast(remoteJid) || isJidBroadcast(remoteJid)) {
+    return null;
+  }
+  const id = msg.key.id;
+  if (!id || !msg.message) return null;
+
+  const group = isJidGroup(remoteJid);
+  const participant = msg.key.participant || remoteJid;
+  const { type, body } = messageText(msg);
+  const tsMs = toNumber(msg.messageTimestamp) * 1000;
+
+  return {
+    wamid: `${remoteJid}:${id}`,
+    waId: remoteJid,
+    // Group subject is set from the group list; pushName would be the sender, not the group.
+    contactName: group ? null : msg.pushName || null,
+    phoneNumberId: "baileys",
+    displayPhoneNumber: state.user?.id || null,
+    direction: msg.key.fromMe ? "outbound" : "inbound",
+    waFrom: msg.key.fromMe ? state.user?.id || "me" : participant,
+    waTo: remoteJid,
+    messageType: type,
+    body,
+    mediaId: null,
+    mimeType: null,
+    status: null,
+    payload: msg,
+    waTimestamp: tsMs > 0 ? new Date(tsMs) : new Date(),
+  };
+}
+
+/** Save a row only if its chat is selected for backup; otherwise just remember the chat. */
+async function storeRow(row: UpsertMessageInput): Promise<boolean> {
+  if (await isBackupEnabled(row.waId)) {
+    await upsertMessage(row);
+    return true;
+  }
+  await touchConversation({
+    waId: row.waId,
+    contactName: row.contactName,
+    phoneNumberId: row.phoneNumberId,
+    displayPhoneNumber: row.displayPhoneNumber,
+    waTimestamp: row.waTimestamp,
+  });
+  return false;
+}
+
 async function handleCommands(remoteJid: string, text: string): Promise<void> {
   if (!sock) return;
   const cmd = text.trim().toLowerCase();
@@ -152,67 +216,20 @@ async function handleCommands(remoteJid: string, text: string): Promise<void> {
   }
 }
 
-async function persistMessage(msg: WAMessage): Promise<void> {
-  const remoteJid = msg.key.remoteJid;
-  if (!remoteJid || isJidStatusBroadcast(remoteJid) || isJidBroadcast(remoteJid)) {
-    return;
-  }
-
-  const id = msg.key.id;
-  if (!id) return;
-
-  const group = isJidGroup(remoteJid);
-  const participant =
-    msg.key.participant ||
-    (typeof msg.participant === "string" ? msg.participant : null) ||
-    remoteJid;
-  const { type, body } = messageText(msg);
-  const ts =
-    typeof msg.messageTimestamp === "number"
-      ? new Date(msg.messageTimestamp * 1000)
-      : typeof msg.messageTimestamp === "object" &&
-          msg.messageTimestamp &&
-          "low" in msg.messageTimestamp
-        ? new Date(Number(msg.messageTimestamp) * 1000)
-        : new Date();
-
-  const pushName = msg.pushName || null;
-  const row: UpsertMessageInput = {
-    wamid: `${remoteJid}:${id}`,
-    waId: remoteJid,
-    contactName: group ? remoteJid : pushName,
-    phoneNumberId: "baileys",
-    displayPhoneNumber: state.user?.id || null,
-    direction: msg.key.fromMe ? "outbound" : "inbound",
-    waFrom: msg.key.fromMe ? state.user?.id || "me" : participant,
-    waTo: remoteJid,
-    messageType: type,
-    body,
-    mediaId: null,
-    mimeType: null,
-    status: null,
-    payload: msg,
-    waTimestamp: ts,
-  };
+/** Live message from the socket: log it, store it, and answer direct-chat commands. */
+async function persistLiveMessage(msg: WAMessage): Promise<void> {
+  const row = buildRow(msg);
+  if (!row) return;
 
   await logWebhook({ source: "baileys", message: msg });
-
-  if (await isBackupEnabled(remoteJid)) {
-    await upsertMessage(row);
-    console.log(`Backed up ${type} from ${remoteJid}`);
-  } else {
-    await touchConversation({
-      waId: remoteJid,
-      contactName: group ? `Group ${remoteJid}` : pushName,
-      phoneNumberId: "baileys",
-      displayPhoneNumber: state.user?.id || null,
-      waTimestamp: ts,
-    });
+  const saved = await storeRow(row);
+  if (saved) {
+    console.log(`Backed up ${row.messageType} from ${row.waId}`);
   }
 
-  // Article-style auto replies for direct chats only (not groups / not fromMe).
-  if (!msg.key.fromMe && !group && body) {
-    await handleCommands(remoteJid, body);
+  const group = isJidGroup(row.waId);
+  if (!msg.key.fromMe && !group && row.body) {
+    await handleCommands(row.waId, row.body);
   }
 }
 
@@ -266,6 +283,119 @@ export async function downloadMessageMedia(msg: WAMessage): Promise<Buffer> {
   return Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer as ArrayBuffer);
 }
 
+/**
+ * Resolve with the messages from the next on-demand history response.
+ * Resolves with [] on timeout so the backfill loop can stop cleanly.
+ */
+function waitForOnDemandHistory(timeoutMs: number): Promise<WAMessage[]> {
+  return new Promise((resolve) => {
+    const current = sock;
+    if (!current) {
+      resolve([]);
+      return;
+    }
+    const onSet = (data: {
+      messages: WAMessage[];
+      syncType?: proto.HistorySync.HistorySyncType | null;
+    }) => {
+      if (data.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return;
+      clearTimeout(timer);
+      current.ev.off("messaging-history.set", onSet);
+      resolve(data.messages ?? []);
+    };
+    const timer = setTimeout(() => {
+      current.ev.off("messaging-history.set", onSet);
+      resolve([]);
+    }, timeoutMs);
+    current.ev.on("messaging-history.set", onSet);
+  });
+}
+
+export function getBackfillStatus(jid: string): BackfillStatus | null {
+  return backfills.get(jid) ?? null;
+}
+
+/**
+ * Pull older messages for a selected group from the phone, going backwards from
+ * the oldest message already stored, and save them. Runs in the background.
+ */
+export function startBackfill(jid: string): { ok: true } | { ok: false; error: string } {
+  if (!sock || state.status !== "open") {
+    return { ok: false, error: "WhatsApp is not connected" };
+  }
+  if (backfillRunning) {
+    return { ok: false, error: "A backfill is already running" };
+  }
+  backfillRunning = true;
+  const status: BackfillStatus = {
+    state: "running",
+    fetched: 0,
+    saved: 0,
+    batches: 0,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    error: null,
+  };
+  backfills.set(jid, status);
+  void runBackfill(jid, status).finally(() => {
+    backfillRunning = false;
+  });
+  return { ok: true };
+}
+
+async function runBackfill(jid: string, status: BackfillStatus): Promise<void> {
+  try {
+    let anchor = await getBackfillAnchor(jid);
+    if (!anchor) {
+      throw new Error(
+        "No stored message to start from yet. Wait for one live message in this group, then retry.",
+      );
+    }
+
+    for (let i = 0; i < BACKFILL_MAX_BATCHES; i++) {
+      if (!sock || state.status !== "open") {
+        throw new Error("WhatsApp disconnected during backfill");
+      }
+
+      await sock.fetchMessageHistory(
+        BACKFILL_BATCH_SIZE,
+        { remoteJid: jid, fromMe: anchor.fromMe, id: anchor.id },
+        anchor.tsMs,
+      );
+      const batch = (await waitForOnDemandHistory(BACKFILL_FETCH_TIMEOUT_MS)).filter(
+        (m) => m.key.remoteJid === jid,
+      );
+      status.batches += 1;
+      if (!batch.length) break;
+
+      status.fetched += batch.length;
+      for (const msg of batch) {
+        const row = buildRow(msg);
+        if (row && (await storeRow(row))) status.saved += 1;
+      }
+
+      // Walk further back from the oldest message in this batch.
+      const oldest = batch
+        .map((m) => ({ m, ts: toNumber(m.messageTimestamp) * 1000 }))
+        .filter((x) => x.ts > 0 && x.m.key.id)
+        .sort((a, b) => a.ts - b.ts)[0];
+      if (!oldest || oldest.ts >= anchor.tsMs) break;
+      anchor = {
+        id: oldest.m.key.id!,
+        fromMe: Boolean(oldest.m.key.fromMe),
+        tsMs: oldest.ts,
+      };
+    }
+
+    status.state = "done";
+  } catch (e) {
+    status.state = "error";
+    status.error = e instanceof Error ? e.message : String(e);
+  } finally {
+    status.finishedAt = new Date().toISOString();
+  }
+}
+
 function scheduleReconnect(delayMs = 5000): void {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
@@ -285,7 +415,7 @@ export async function startBaileys(): Promise<void> {
     const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     // Fixed vs article: fetchLatestBaileysVersion often causes Connection Failure
     // before QR; use current WhatsApp Web version instead.
-    const { version, isLatest } = await fetchLatestWaWebVersion();
+    const { version, isLatest } = await fetchLatestWaWebVersion({});
     console.log(`WhatsApp Web version ${version.join(".")} (latest=${isLatest})`);
 
     // Fixed vs article: do NOT use deprecated printQRInTerminal.
@@ -313,7 +443,6 @@ export async function startBaileys(): Promise<void> {
       if (qr) {
         state.status = "qr";
         state.qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
-        // Terminal QR for local/dev (article intent, without deprecated option).
         qrcodeTerminal.generate(qr, { small: true });
         console.log("Scan the QR code with WhatsApp → Linked devices");
       }
@@ -340,22 +469,18 @@ export async function startBaileys(): Promise<void> {
         state.qrDataUrl = null;
         state.lastError = null;
         const id = next.user?.id || "";
-        state.user = {
-          id,
-          name: next.user?.name,
-        };
+        state.user = { id, name: next.user?.name };
         console.log("Connected to WhatsApp!", id);
       }
     });
 
-    // Fixed vs article: handle every message in the batch, not only messages[0],
-    // and support extendedTextMessage / media captions (not only conversation).
+    // Handle every message in the batch, not only messages[0].
     next.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify" && type !== "append") return;
       for (const msg of messages) {
         try {
           if (!msg.message) continue;
-          await persistMessage(msg);
+          await persistLiveMessage(msg);
         } catch (e) {
           console.error("Failed to process message", e);
         }

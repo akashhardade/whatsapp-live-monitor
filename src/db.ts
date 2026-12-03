@@ -234,6 +234,67 @@ export async function listBackedUpData(limit = 500) {
   return rows;
 }
 
+/** Oldest stored Baileys message in a chat, used as the anchor for history backfill. */
+export async function getBackfillAnchor(
+  waId: string,
+): Promise<{ id: string; fromMe: boolean; tsMs: number } | null> {
+  const { rows } = await pool.query<{ wamid: string; direction: string; at: Date }>(
+    `select m.wamid, m.direction, coalesce(m.wa_timestamp, m.created_at) as at
+     from messages m
+     join conversations c on c.id = m.conversation_id
+     where c.wa_id = $1 and m.direction in ('inbound', 'outbound')
+     order by coalesce(m.wa_timestamp, m.created_at) asc
+     limit 1`,
+    [waId],
+  );
+  const row = rows[0];
+  const prefix = `${waId}:`;
+  if (!row || !row.wamid.startsWith(prefix)) return null;
+  return {
+    id: row.wamid.slice(prefix.length),
+    fromMe: row.direction === "outbound",
+    tsMs: new Date(row.at).getTime(),
+  };
+}
+
+/** Enabled backup groups with message stats, for the dashboard sidebar. */
+export async function listBackupGroups() {
+  const { rows } = await pool.query(
+    `select
+       t.target_key as key,
+       coalesce(t.label, t.target_key) as label,
+       t.kind,
+       (select count(*)::int from messages m
+          join conversations c on c.id = m.conversation_id
+          where c.wa_id = t.target_key and m.direction <> 'status') as message_count,
+       (select max(coalesce(m.wa_timestamp, m.created_at)) from messages m
+          join conversations c on c.id = m.conversation_id
+          where c.wa_id = t.target_key and m.direction <> 'status') as last_at
+     from backup_targets t
+     where t.enabled = true
+     order by coalesce(t.label, t.target_key) asc`,
+  );
+  return rows;
+}
+
+/** Latest N messages of one group, returned oldest-first for chat display. */
+export async function listGroupMessages(waId: string, limit = 1000) {
+  const { rows } = await pool.query(
+    `select * from (
+       select m.wamid, coalesce(m.wa_timestamp, m.created_at) as at, m.direction,
+              m.message_type, m.body, coalesce(m.wa_from, '') as sender
+       from messages m
+       join conversations c on c.id = m.conversation_id
+       where c.wa_id = $1 and m.direction <> 'status'
+       order by coalesce(m.wa_timestamp, m.created_at) desc
+       limit $2
+     ) recent
+     order by at asc`,
+    [waId, limit],
+  );
+  return rows;
+}
+
 export async function getUserData(waId: string) {
   const normalized = waId.replace(/\D/g, "") || waId.trim();
   const { rows: conversations } = await pool.query(
